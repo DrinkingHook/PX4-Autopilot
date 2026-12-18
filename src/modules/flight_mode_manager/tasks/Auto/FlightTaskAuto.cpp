@@ -138,9 +138,8 @@ bool FlightTaskAuto::update()
 	// idle. Hence, reset thrust set-point to NAN in case the
 	// vehicle exits idle.
 	// 翻译：推力设定值仅在怠速时发送。因此，如果车辆退出怠速状态，则将推力设定值重置为 NAN(NAN的意义是使其自动选择合适的参数)。
-	// 本人的解释：可以在下方的switch 语句中看到若车辆处于idle阶段，那么 position velocity xy轴的加速度分别设置为nan和0,但是z轴为100。
-	// 因为px4采用的NED坐标系，若值为正数，则表示向下的一个加速度。目的就是防止车辆在地面乱动或起飞。
-	// 并且不用担心车辆电机会停止转动，因为若处于解锁状态会有最小的输出值。
+	// 可以在下方的switch 语句中看到若车辆处于idle阶段，那么_acceleration_setpoint 的xy被强制设定为0 如果切换到其它状态那么要先切换为NAN 否则会出现推力异常
+	// 同时不用担心车辆电机会停止转动，因为若处于解锁状态会有最小的输出值
 	if (_type_previous == WaypointType::idle) {
 		_acceleration_setpoint.setNaN();
 	}
@@ -152,13 +151,25 @@ bool FlightTaskAuto::update()
 		_gear.landing_gear = landing_gear_s::GEAR_UP;
 	}
 
+	// 除idle状态 其它的设定点值都通过来自其它模块
+	// 例如_triplet_current：
+	// Navigator (navigator_main.cpp:1457)
+	//  _pos_sp_triplet_pub.publish(_pos_sp_triplet)   // position_setpoint_triplet_s, 经纬度+高度
+	//        ↓ uORB
+	// FlightTaskAuto (FlightTaskAuto.hpp:129)
+	//  _position_setpoint_triplet_sub                 // 订阅同一 topic
+	//        ↓ _evaluatePositionSetpointTriplet() (FlightTaskAuto.cpp:458)
+	//  _triplet_current (Vector3f, 本地 NED 米制)      // 转换后的内部缓存
+	//        ↓ update() takeoff 分支 (178-179 行)
+	//  _position_setpoint = _triplet_current
+
 	switch (_type) {
 	case WaypointType::idle:
 		// Send zero thrust setpoint
 		// 翻译：发送0推力设定点
 		_position_setpoint.setNaN(); // Don't require any position/velocity setpoints
 		_velocity_setpoint.setNaN();
-		// 施加较大的向下加速度以确保没有推力
+		// 施加较大的向下加速度以确保没有推力(因为px4采用的NED坐标系，若值为正数，则表示向下的一个加速度。目的就是防止车辆在地面乱动或起飞)
 		_acceleration_setpoint = Vector3f(0.f, 0.f, 100.f); // High downwards acceleration to make sure there's no thrust
 		break;
 
@@ -184,18 +195,23 @@ bool FlightTaskAuto::update()
 				_time_stamp_airborne = 0;
 			}
 
+			// 处于空中状态
 			const bool airborne = _takeoff_status_sub.get().takeoff_state >= takeoff_status_s::TAKEOFF_STATE_FLIGHT;
 
 			if (!airborne) {
+				// 记录起飞位置
 				_takeoff_liftoff_position = _position;
+				// 强制平滑器保持当前 XY 位置
 				_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
 				_time_stamp_airborne = 0;
 
 			} else if (_time_stamp_airborne == 0) {
+				// 记录起飞时间
 				_time_stamp_airborne = _time_stamp_current;
 			}
 
 			// Hold the liftoff position until airborne for MIS_TKO_PREC_DLY and Navigator has moved the setpoint onto the target.
+			// 翻译：保持起飞位置不变，直到满足以下条件：持续时间达到 MIS_TKO_PREC_DLY 且导航器已将设定点移动至目标位置
 			if (Vector2f(_takeoff_liftoff_position).isAllFinite() && !_followPrecisionTakeoffTarget()) {
 				_position_setpoint.xy() = _takeoff_liftoff_position.xy();
 			}
@@ -211,6 +227,7 @@ bool FlightTaskAuto::update()
 	case WaypointType::position:
 	default:
 		// Simple waypoint navigation: go to xyz target, with standard limitations
+		// 翻译：简单的航点导航：前往 xyz 目标，遵循标准限制
 		_position_setpoint = _triplet_current;
 		_velocity_setpoint.setNaN();
 		break;
@@ -222,9 +239,11 @@ bool FlightTaskAuto::update()
 
 	if (_type == WaypointType::position && _hasPassedCurrentWaypoint()) {
 		// Anchor the leg at the current position to not extrapolate past an unreached waypoint
+		// 翻译：将航段起点固定在当前位置，以避免推算超出尚未到达的航点
 		waypoints[0] = _position;
 	}
 
+	// 坐标是否已修改
 	if (isTargetModified()) {
 		// In case the target has been modified, we take this as the next waypoints
 		waypoints[2] = _position_setpoint;
@@ -235,9 +254,11 @@ bool FlightTaskAuto::update()
 	const bool force_zero_velocity_setpoint = should_wait_for_yaw_align || _is_emergency_braking_active;
 	_updateTrajConstraints();
 
+	// 紧急制动是否激活
 	if (_is_emergency_braking_active) {
 		// Keep the trajectory position on the vehicle so the position error doesn't get corrected at
 		// the expense of the braking feedforward.
+		// 翻译：将轨迹位置保持在载具端，确保位置误差的修正不会以牺牲制动前馈为代价
 		_position_smoothing.forceSetPosition(_position);
 	}
 

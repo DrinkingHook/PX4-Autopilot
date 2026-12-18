@@ -123,3 +123,4 @@ _emscripten_sdk/
 # Claude Code local settings and worktrees
 .claude/settings.local.json
 /.claude/worktrees/
+.cache/
