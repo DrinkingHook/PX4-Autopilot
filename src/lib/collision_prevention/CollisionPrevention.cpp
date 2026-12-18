@@ -183,8 +183,7 @@ void CollisionPrevention::_updateObstacleData()
 
 	for (int i = 0; i < BIN_COUNT; i++) {
 		// if the data is stale, reset the bin
-		// 翻译：如果数据过期，则重置该bin
-		if (getTime() - _data_timestamps[i] > RANGE_STREAM_TIMEOUT_US) {
+		if (getTime() > _data_timestamps[i] + RANGE_STREAM_TIMEOUT_US) {
 			_obstacle_map_body_frame.distances[i] = UINT16_MAX;
 		}
 
@@ -196,7 +195,7 @@ void CollisionPrevention::_updateObstacleData()
 		// check if there is avaliable data and the data of the map is not stale
 		// 翻译：检查是否有可用数据且障碍物地图数据不陈旧
 		if (bin_distance < UINT16_MAX
-		    && (getTime() - _obstacle_map_body_frame.timestamp) < RANGE_STREAM_TIMEOUT_US) {
+		    && (getTime() < _obstacle_map_body_frame.timestamp + RANGE_STREAM_TIMEOUT_US)) {
 			_obstacle_data_present = true;
 		}
 
@@ -246,7 +245,7 @@ void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel
 		// if distance data is stale, switch to Loiter
 		// 翻译：如果距离数据过时，切换到Loiter模式
 		if (getElapsedTime(&_last_timeout_warning) > 1_s && getElapsedTime(&_time_activated) > 1_s) {
-			if ((now - _obstacle_map_body_frame.timestamp) > TIMEOUT_HOLD_US &&
+			if ((now > _obstacle_map_body_frame.timestamp + TIMEOUT_HOLD_US) &&
 			    getElapsedTime(&_time_activated) > TIMEOUT_HOLD_US) {
 				_publishVehicleCmdDoLoiter();
 			}

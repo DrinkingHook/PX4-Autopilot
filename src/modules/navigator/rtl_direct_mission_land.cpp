@@ -186,17 +186,17 @@ void RtlDirectMissionLand::setActiveMissionItems()
 		}
 
 		_mission_item.altitude = _rtl_alt;
-		_mission_item.altitude_is_relative = false;
+		_mission_item.frame = navigator_mission_item_s::FRAME_GLOBAL;
 
 		_mission_item.acceptance_radius = _navigator->get_acceptance_radius();
 		_mission_item.time_inside = 0.0f;
 		_mission_item.autocontinue = true;
-		_mission_item.origin = ORIGIN_ONBOARD;
+		_mission_item.origin = navigator_mission_item_s::ORIGIN_ONBOARD;
 
-		mavlink_log_info(_navigator->get_mavlink_log_pub(), "Return mission landing: climb to %d m\t",
+		mavlink_log_info(_navigator->get_mavlink_log_pub(), "Return mission landing: climb to %d m AMSL\t",
 				 (int)ceilf(_rtl_alt));
 		events::send<int32_t>(events::ID("rtl_mission_land_climb"), events::Log::Info,
-				      "Return mission landing: climb to {1m_v}",
+				      "Return mission landing: climb to {1m_v} AMSL",
 				      (int32_t)ceilf(_rtl_alt));
 
 		mission_item_to_position_setpoint(_mission_item, &pos_sp_triplet->current);
@@ -242,11 +242,11 @@ void RtlDirectMissionLand::setActiveMissionItems()
 		_mission_item.lon = point(1);
 		_mission_item.nav_cmd = NAV_CMD_WAYPOINT;
 		_mission_item.altitude = _rtl_alt;
-		_mission_item.altitude_is_relative = false;
+		_mission_item.frame = navigator_mission_item_s::FRAME_GLOBAL;
 		_mission_item.acceptance_radius = _navigator->get_acceptance_radius();
 		_mission_item.time_inside = 0.0f;
 		_mission_item.autocontinue = true;
-		_mission_item.origin = ORIGIN_ONBOARD;
+		_mission_item.origin = navigator_mission_item_s::ORIGIN_ONBOARD;
 		_mission_item.loiter_radius = _navigator->get_default_loiter_rad();
 
 		mission_item_to_position_setpoint(_mission_item, &pos_sp_triplet->current);
@@ -254,7 +254,7 @@ void RtlDirectMissionLand::setActiveMissionItems()
 		// If next point does not exist, we have NaN and inalid next setpoint
 		// 翻译：如果下一个点不存在，则返回 NaN 值，并且下一个设定点无效
 		pos_sp_triplet->next.valid = next_point.isAllFinite();
-		pos_sp_triplet->next.alt = _rtl_alt;
+		set_setpoint_altitude_amsl(pos_sp_triplet->next, _rtl_alt);
 		pos_sp_triplet->next.type = position_setpoint_s::SETPOINT_TYPE_POSITION;
 		pos_sp_triplet->next.lat = next_point(0);
 		pos_sp_triplet->next.lon = next_point(1);
@@ -300,13 +300,7 @@ void RtlDirectMissionLand::setActiveMissionItems()
 
 		mission_item_to_position_setpoint(_mission_item, &pos_sp_triplet->current);
 
-		// Only set the previous position item if the current one really changed
-		// 翻译：只有当当前位置点真的改变时才设置前一个位置点
-		if ((_work_item_type != WorkItemType::WORK_ITEM_TYPE_MOVE_TO_LAND) &&
-		    (_work_item_type != WorkItemType::WORK_ITEM_TYPE_ALIGN_TO_LAND) &&
-		    !position_setpoint_equal(&pos_sp_triplet->current, &current_setpoint_copy)) {
-			pos_sp_triplet->previous = current_setpoint_copy;
-		}
+		updatePreviousSetpointIfChanged(current_setpoint_copy);
 
 		// prevent lateral guidance from loitering at a waypoint as part of a mission landing if the altitude
 		// is not achieved.
@@ -324,22 +318,10 @@ void RtlDirectMissionLand::setActiveMissionItems()
 		}
 	}
 
-	issue_command(_mission_item);
-
-	/* set current work item type */
-	_work_item_type = new_work_item_type;
+	activateWorkItem(new_work_item_type);
 
 	// Keep the climb pending across mission updates until it completes.
 	_needs_climbing = _work_item_type == WorkItemType::WORK_ITEM_TYPE_CLIMB;
-
-	reset_mission_item_reached();
-
-	if (_mission_type == MissionType::MISSION_TYPE_MISSION) {
-		set_mission_result();
-	}
-
-	publish_navigator_mission_item(); // for logging
-	_navigator->set_position_setpoint_triplet_updated();
 }
 
 rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
@@ -376,17 +358,11 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 			float altitude_at_calculation_point;
 
 			if (is_in_climbing_submode) {
-				if (_enforce_rtl_alt) {
+				if (_global_pos_sub.get().alt < _rtl_alt) {
 					_rtl_time_estimator.addVertDistance(_rtl_alt - _global_pos_sub.get().alt);
-					altitude_at_calculation_point = _rtl_alt;
-
-				} else {
-					if (_global_pos_sub.get().alt < _rtl_alt) {
-						_rtl_time_estimator.addVertDistance(_rtl_alt - _global_pos_sub.get().alt);
-					}
-
-					altitude_at_calculation_point = math::max(_rtl_alt, _global_pos_sub.get().alt);
 				}
+
+				altitude_at_calculation_point = math::max(_rtl_alt, _global_pos_sub.get().alt);
 
 			} else {
 				altitude_at_calculation_point = _global_pos_sub.get().alt;
@@ -409,6 +385,11 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 						_rtl_time_estimator.reset();
 						break;
 					}
+
+					// a terrain-relative item has no AMSL altitude: estimate it at the altitude of the previous point
+					const float item_altitude_amsl = get_absolute_altitude_for_item(next_position_mission_item);
+					const float next_altitude = PX4_ISFINITE(item_altitude_amsl) ? item_altitude_amsl :
+								    altitude_at_calculation_point;
 
 					switch (next_position_mission_item.nav_cmd) {
 					case NAV_CMD_LOITER_UNLIMITED: {
@@ -454,7 +435,7 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 							_rtl_time_estimator.addDistance(hor_dist, direction, 0.f);
 
 							// Add the vertical loiter
-							_rtl_time_estimator.addVertDistance(get_absolute_altitude_for_item(next_position_mission_item) -
+							_rtl_time_estimator.addVertDistance(next_altitude -
 											    altitude_at_calculation_point);
 
 							break;
@@ -476,7 +457,7 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 							    && (!_vehicle_status_sub.get().is_vtol)) {
 
 								_rtl_time_estimator.addDistance(hor_dist, direction,
-												get_absolute_altitude_for_item(next_position_mission_item) - altitude_at_calculation_point);
+												next_altitude - altitude_at_calculation_point);
 
 							} else {
 								// For VTOL, Rotary, go there horizontally first, then land
@@ -487,7 +468,7 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 									_rtl_time_estimator.setVehicleType(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
 								}
 
-								_rtl_time_estimator.addVertDistance(get_absolute_altitude_for_item(next_position_mission_item) -
+								_rtl_time_estimator.addVertDistance(next_altitude -
 												    altitude_at_calculation_point);
 							}
 
@@ -505,7 +486,7 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 									       hor_position_at_calculation_point(1), next_position_mission_item.lat, next_position_mission_item.lon);
 
 							_rtl_time_estimator.addDistance(hor_dist, direction,
-											get_absolute_altitude_for_item(next_position_mission_item) - altitude_at_calculation_point);
+											next_altitude - altitude_at_calculation_point);
 							break;
 						}
 					}
@@ -513,7 +494,7 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
 					start_item_index = next_mission_item_index + 1;
 					hor_position_at_calculation_point(0) = next_position_mission_item.lat;
 					hor_position_at_calculation_point(1) = next_position_mission_item.lon;
-					altitude_at_calculation_point = get_absolute_altitude_for_item(next_position_mission_item);
+					altitude_at_calculation_point = next_altitude;
 
 
 				} else {
@@ -531,19 +512,8 @@ rtl_time_estimate_s RtlDirectMissionLand::calc_rtl_time_estimate()
  */
 bool RtlDirectMissionLand::checkNeedsToClimb()
 {
-	bool needs_climbing{false};
-
-	if ((_global_pos_sub.get().alt < _rtl_alt) || _enforce_rtl_alt) {
-
-		// If lower than return altitude, climb up first.
-		// If enforce_rtl_alt is true then forcing altitude change even if above.
- 		// 翻译：如果低于返回高度，则先爬升
-		// 	如果强制返回高度，则强制高度变化，即使在上面
-		needs_climbing = true;
-
-	}
-
-	return needs_climbing;
+	// If lower than return altitude, climb up first.
+	return _global_pos_sub.get().alt < _rtl_alt;
 }
 
 #if CONFIG_NAVIGATOR_GEOFENCE_AVOIDANCE

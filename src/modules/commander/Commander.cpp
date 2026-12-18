@@ -42,6 +42,7 @@
 
 /* commander module headers */
 #include "Arming/ArmAuthorization/ArmAuthorization.h"
+#include "calibration_routines.h"
 #include "commander_helper.h"
 #include "esc_calibration.h"
 #define DEFINE_GET_PX4_CUSTOM_MODE
@@ -55,6 +56,7 @@
 #include <drivers/drv_hrt.h>
 #include <drivers/drv_tone_alarm.h>
 #include <lib/geo/geo.h>
+#include <lib/rover_control/RoverControl.hpp>
 #include <mathlib/mathlib.h>
 #include <px4_platform_common/events.h>
 #include <px4_platform_common/px4_config.h>
@@ -205,7 +207,7 @@ static bool wait_for_vehicle_command_reply(const uint32_t cmd,
 {
 	hrt_abstime start = hrt_absolute_time();
 
-	while (hrt_absolute_time() - start < 100_ms) {
+	while (hrt_absolute_time() < start + 100_ms) {
 		if (vehicle_command_ack_sub.update()) {
 			if (vehicle_command_ack_sub.get().command == cmd) {
 				return vehicle_command_ack_sub.get().result == vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED;
@@ -608,7 +610,7 @@ int Commander::custom_command(int argc, char *argv[])
 	if (!strcmp(argv[0], "poweroff")) {
 
 		bool ret = send_vehicle_command(vehicle_command_s::VEHICLE_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
-						2.0f);
+						vehicle_command_s::REBOOT_SHUTDOWN_ACTION_SHUTDOWN);
 
 		return (ret ? 0 : 1);
 	}
@@ -696,9 +698,9 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 	    || _vehicle_status.rc_calibration_in_progress
 	    || _actuator_armed.in_esc_calibration_mode) {
 
-		mavlink_log_critical(&_mavlink_log_pub, "Arming denied: calibrating\t");
+		mavlink_log_critical(&_mavlink_log_pub, "Vehicle arming denied: calibrating\t");
 		events::send(events::ID("commander_arm_denied_calibrating"), {events::Log::Critical, events::LogInternal::Info},
-			     "Arming denied: calibrating");
+			     "Vehicle arming denied: calibrating");
 		tune_negative(true);
 		return TRANSITION_DENIED;
 	}
@@ -718,8 +720,26 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 				bool throttle_safe;
 
 				if (_vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROVER) {
-					// Rovers: center stick = stop, safe to arm near center
-					throttle_safe = (fabsf(_last_manual_throttle) < 0.2f);
+					// Rovers: centered sticks = stop. RO_STICK_MAP decides which sticks drive forward and sideways,
+					// it only exists if a rover module is built, otherwise the default mapping is used.
+					int32_t stick_map = 0;
+
+					if (_param_ro_stick_map != PARAM_INVALID) {
+						param_get(_param_ro_stick_map, &stick_map);
+					}
+
+					// CA_AIRFRAME: 6 = differential rover, 13 = mecanum rover. Only mecanum rovers use the lateral stick.
+					// In manual parking both drive the left and right wheels with the vertical sticks, not RO_STICK_MAP.
+					int32_t airframe = 0;
+
+					if (_param_ca_airframe != PARAM_INVALID) {
+						param_get(_param_ca_airframe, &airframe);
+					}
+
+					const bool can_drive_sideways = (airframe == 13);
+					const bool manual_parking = (_vehicle_status.nav_state == vehicle_status_s::NAVIGATION_STATE_MANUAL_PARKING);
+					const bool tank_style_sticks = manual_parking && (airframe == 6 || airframe == 13);
+					throttle_safe = !RoverControl::sticksCommandMotion(_last_manual_control_setpoint, stick_map, can_drive_sideways, tank_style_sticks);
 
 				} else if (_vehicle_control_mode.flag_control_climb_rate_enabled) {
 					// Climb-rate modes (AltCtl, PosCtl, etc.): center = hover, safe at or below center
@@ -731,9 +751,9 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 				}
 
 				if (!throttle_safe) {
-					mavlink_log_critical(&_mavlink_log_pub, "Arming denied: throttle not in safe position\t");
+					mavlink_log_critical(&_mavlink_log_pub, "Vehicle arming denied: throttle not in safe position\t");
 					events::send(events::ID("commander_arm_denied_throttle_unsafe"), {events::Log::Critical, events::LogInternal::Info},
-						     "Arming denied: throttle not in safe position");
+						     "Vehicle arming denied: throttle not in safe position");
 					tune_negative(true);
 					return TRANSITION_DENIED;
 				}
@@ -744,12 +764,12 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 
 		if (!_health_and_arming_checks.canArm(_vehicle_status.nav_state)) {
 			tune_negative(true);
-			mavlink_log_critical(&_mavlink_log_pub, "Arming denied: Resolve system health failures first\t");
+			mavlink_log_critical(&_mavlink_log_pub, "Vehicle arming denied: Resolve system health failures first\t");
 			/* EVENT
 			 * @type append_health_and_arming_messages
 			 */
 			events::send<uint32_t>(events::ID("commander_arm_denied_resolve_failures"), {events::Log::Critical, events::LogInternal::Info},
-					       "Arming denied: Resolve system health failures first", get_px4_custom_mode(_vehicle_status.nav_state).data);
+					       "Vehicle arming denied: Resolve system health failures first", get_px4_custom_mode(_vehicle_status.nav_state).data);
 			return TRANSITION_DENIED;
 		}
 	}
@@ -767,9 +787,9 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 	_vehicle_status.arming_state = vehicle_status_s::ARMING_STATE_ARMED;
 	_vehicle_status.latest_arming_reason = (uint8_t)calling_reason;
 
-	mavlink_log_info(&_mavlink_log_pub, "Armed by %s\t", arm_disarm_reason_str(calling_reason));
+	mavlink_log_info(&_mavlink_log_pub, "Vehicle armed by %s\t", arm_disarm_reason_str(calling_reason));
 	events::send<events::px4::enums::arm_disarm_reason_t>(events::ID("commander_armed_by"), events::Log::Info,
-			"Armed by {1}", calling_reason);
+			"Vehicle armed by {1}", calling_reason);
 
 	_status_changed = true;
 
@@ -794,10 +814,10 @@ transition_result_t Commander::disarm(arm_disarm_reason_t calling_reason, bool f
 
 		if (!landed && !(mc_manual_thrust_mode && commanded_by_rc)) {
 			if (calling_reason != arm_disarm_reason_t::stick_gesture) {
-				mavlink_log_critical(&_mavlink_log_pub, "Disarming denied: not landed\t");
+				mavlink_log_critical(&_mavlink_log_pub, "Vehicle disarming denied: not landed\t");
 				events::send(events::ID("commander_disarm_denied_not_landed"),
 				{events::Log::Critical, events::LogInternal::Info},
-				"Disarming denied: not landed");
+				"Vehicle disarming denied: not landed");
 			}
 
 			return TRANSITION_DENIED;
@@ -815,9 +835,9 @@ transition_result_t Commander::disarm(arm_disarm_reason_t calling_reason, bool f
 
 	_user_mode_intention.onDisarm();
 
-	mavlink_log_info(&_mavlink_log_pub, "Disarmed by %s\t", arm_disarm_reason_str(calling_reason));
+	mavlink_log_info(&_mavlink_log_pub, "Vehicle disarmed by %s\t", arm_disarm_reason_str(calling_reason));
 	events::send<events::px4::enums::arm_disarm_reason_t>(events::ID("commander_disarmed_by"), events::Log::Info,
-			"Disarmed by {1}", calling_reason);
+			"Vehicle disarmed by {1}", calling_reason);
 
 	if (_param_com_force_safety.get()) {
 		_safety.activateSafety();
@@ -852,10 +872,15 @@ Commander::Commander() :
 	// default for vtol is rotary wing
 	_vtol_vehicle_status.vehicle_vtol_state = vtol_vehicle_status_s::VEHICLE_VTOL_STATE_MC;
 
+	// Check if FMU LED off mode is enabled
+	_led_off = _param_sys_led_off.get();
+
 	param_t param_mav_comp_id = param_find("MAV_COMP_ID");
 	param_t param_mav_sys_id = param_find("MAV_SYS_ID");
 	_param_mav_type = param_find("MAV_TYPE");
 	_param_rc_map_fltmode = param_find("RC_MAP_FLTMODE");
+	_param_ro_stick_map = param_find("RO_STICK_MAP");
+	_param_ca_airframe = param_find("CA_AIRFRAME");
 
 	int32_t value_int32 = 0;
 
@@ -1183,8 +1208,13 @@ Commander::handle_command(const vehicle_command_s &cmd)
 		break;
 
 	case vehicle_command_s::VEHICLE_CMD_DO_SET_HOME: {
-			if (_param_com_home_en.get()) {
-				bool use_current = cmd.param1 > 0.5f;
+			// COM_HOME_EN only disables setting home automatically, it can still be set manually
+			if (!(fabsf(cmd.param1) < FLT_EPSILON) && !(fabsf(cmd.param1 - 1.f) < FLT_EPSILON)) {
+				// param1 is a MAV_BOOL: 1 uses the current position, 0 the specified location
+				cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED;
+
+			} else {
+				const bool use_current = fabsf(cmd.param1 - 1.f) < FLT_EPSILON;
 
 				if (use_current) {
 					/* use current position */
@@ -1220,10 +1250,6 @@ Commander::handle_command(const vehicle_command_s &cmd)
 						cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED;
 					}
 				}
-
-			} else {
-				// COM_HOME_EN disabled
-				cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED;
 			}
 		}
 		break;
@@ -1307,40 +1333,6 @@ Commander::handle_command(const vehicle_command_s &cmd)
 			} else {
 				printRejectMode(vehicle_status_s::NAVIGATION_STATE_AUTO_PRECLAND);
 				cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED;
-			}
-		}
-		break;
-
-	case vehicle_command_s::VEHICLE_CMD_MISSION_START: {
-
-			cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED;
-
-			// check if current mission and first item are valid
-			// 翻译：检查当前任务和第一个项目是否有效
-			if (!_failsafe_flags.auto_mission_missing) {
-
-				// requested first mission item valid
-				// 翻译：申请的第一个任务项目有效
-				// _mission_result_sub.get().seq_total表示为总航点数
-				if (PX4_ISFINITE(cmd.param1) && (cmd.param1 >= -1) && (cmd.param1 < _mission_result_sub.get().seq_total)) {
-
-					// Switch to AUTO_MISSION but don't arm: arming is a separate command.
-					// If disarmed, the mission starts once the vehicle is armed.
-					if (_user_mode_intention.change(vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION, getSourceFromCommand(cmd))) {
-
-						// mavlink_log_info(&_mavlink_log_pub, "missionstart ----- missionstart\t");
-						cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED;
-
-					} else {
-						printRejectMode(vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION);
-						cmd_result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED;
-					}
-				}
-
-			} else {
-				mavlink_log_critical(&_mavlink_log_pub, "Mission start denied! No valid mission\t");
-				events::send(events::ID("commander_mission_start_denied_no_mission"), {events::Log::Critical, events::LogInternal::Info},
-					     "Mission start denied! No valid mission");
 			}
 		}
 		break;
@@ -1441,14 +1433,13 @@ Commander::handle_command(const vehicle_command_s &cmd)
 
 			const int param1 = cmd.param1;
 
-			if (param1 == 0) {
-				// 0: Do nothing for autopilot
+			if (param1 == vehicle_command_s::REBOOT_SHUTDOWN_ACTION_NONE) {
 				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED);
 
 #if defined(CONFIG_BOARDCTL_RESET)
 
-			} else if ((param1 == 1) && (!isArmed() || isTerminated()) && (px4_reboot_request(REBOOT_REQUEST, 400_ms) == 0)) {
-				// 1: Reboot autopilot
+			} else if ((param1 == vehicle_command_s::REBOOT_SHUTDOWN_ACTION_REBOOT) && (!isArmed() || isTerminated())
+				   && (px4_reboot_request(REBOOT_REQUEST, 400_ms) == 0)) {
 				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED);
 
 				while (1) { px4_usleep(1); }
@@ -1457,8 +1448,8 @@ Commander::handle_command(const vehicle_command_s &cmd)
 
 #if defined(BOARD_HAS_POWER_CONTROL)
 
-			} else if ((param1 == 2) && !isArmed() && (px4_shutdown_request(400_ms) == 0)) {
-				// 2: Shutdown autopilot
+			} else if ((param1 == vehicle_command_s::REBOOT_SHUTDOWN_ACTION_SHUTDOWN) && !isArmed()
+				   && (px4_shutdown_request(400_ms) == 0)) {
 				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED);
 
 				while (1) { px4_usleep(1); }
@@ -1467,13 +1458,25 @@ Commander::handle_command(const vehicle_command_s &cmd)
 
 #if defined(CONFIG_BOARDCTL_RESET)
 
-			} else if ((param1 == 3) && !isArmed() && (px4_reboot_request(REBOOT_TO_BOOTLOADER, 400_ms) == 0)) {
-				// 3: Reboot autopilot and keep it in the bootloader until upgraded.
+			} else if ((param1 == vehicle_command_s::REBOOT_SHUTDOWN_ACTION_REBOOT_TO_BOOTLOADER) && !isArmed()
+				   && (px4_reboot_request(REBOOT_TO_BOOTLOADER, 400_ms) == 0)) {
 				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED);
 
 				while (1) { px4_usleep(1); }
 
 #endif // CONFIG_BOARDCTL_RESET
+
+// The ROM bootloader writes any image, so a build that only boots signed images must not offer it.
+#if defined(CONFIG_BOARDCTL_RESET) && defined(BOARD_HAS_ISP_BOOTLOADER) && !defined(CONFIG_BOARD_SECUREBOOT)
+
+			} else if ((param1 == vehicle_command_s::REBOOT_SHUTDOWN_ACTION_REBOOT_TO_ROM_BOOTLOADER) && !isArmed()
+				   && (px4_reboot_request(REBOOT_TO_ISP, 400_ms) == 0)) {
+				// Refused while armed even with REBOOT_SHUTDOWN_CONDITIONS_FORCE, because the board drops off MAVLink until it is reset.
+				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED);
+
+				while (1) { px4_usleep(1); }
+
+#endif // CONFIG_BOARDCTL_RESET && BOARD_HAS_ISP_BOOTLOADER && !CONFIG_BOARD_SECUREBOOT
 
 			} else {
 				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_DENIED);
@@ -1484,7 +1487,14 @@ Commander::handle_command(const vehicle_command_s &cmd)
 
 	case vehicle_command_s::VEHICLE_CMD_PREFLIGHT_CALIBRATION: {
 
-			if (isArmed() || _worker_thread.isBusy()) {
+			if (_worker_thread.isBusy()
+			    && (int)(cmd.param1) == 0 && (int)(cmd.param2) == 0 && (int)(cmd.param3) == 0
+			    && (int)(cmd.param4) == 0 && (int)(cmd.param5) == 0 && (int)(cmd.param6) == 0
+			    && (int)(cmd.param7) == 0) {
+				// cancel: the running calibration acks it once it has stopped
+				calibrate_cancel_request(cmd);
+
+			} else if (isArmed() || _worker_thread.isBusy()) {
 
 				// reject if armed or shutting down
 				answer_command(cmd, vehicle_command_ack_s::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED);
@@ -1784,7 +1794,6 @@ Commander::handle_command(const vehicle_command_s &cmd)
 	case vehicle_command_s::VEHICLE_CMD_DO_SET_MISSION_CURRENT:
 	case vehicle_command_s::VEHICLE_CMD_LOGGING_START:
 	case vehicle_command_s::VEHICLE_CMD_LOGGING_STOP:
-	case vehicle_command_s::VEHICLE_CMD_NAV_DELAY:
 	case vehicle_command_s::VEHICLE_CMD_DO_SET_ROI:
 	case vehicle_command_s::VEHICLE_CMD_NAV_ROI:
 	case vehicle_command_s::VEHICLE_CMD_DO_SET_ROI_LOCATION:
@@ -1803,6 +1812,7 @@ Commander::handle_command(const vehicle_command_s &cmd)
 	case vehicle_command_s::VEHICLE_CMD_EXTERNAL_POSITION_ESTIMATE:
 	case vehicle_command_s::VEHICLE_CMD_REQUEST_CAMERA_INFORMATION:
 	case vehicle_command_s::VEHICLE_CMD_EXTERNAL_ATTITUDE_ESTIMATE:
+	case vehicle_command_s::VEHICLE_CMD_EXTERNAL_WIND_ESTIMATE:
 	case vehicle_command_s::VEHICLE_CMD_DO_AUTOTUNE_ENABLE:
 	case vehicle_command_s::VEHICLE_CMD_ESTIMATOR_SENSOR_ENABLE:
 	case vehicle_command_s::VEHICLE_CMD_ACTUATOR_GROUP_TEST:
@@ -2054,6 +2064,12 @@ void Commander::run()
 {
 	/* initialize */
 	led_init();
+
+	// Turn off the FMU LEDs if LED off mode is enabled
+	if (_led_off) {
+		led_all_off();
+	}
+
 	buzzer_init();
 
 #if defined(BOARD_HAS_POWER_CONTROL)
@@ -2144,17 +2160,14 @@ void Commander::run()
 		dataLinkCheck();
 
 		// Check for failure detector status
-		// 翻译：检查故障探测器状态
-		if (_failure_detector.update(_vehicle_status, _vehicle_control_mode)) {
+		if (_failure_detector.update(_vehicle_status, _vehicle_control_mode, _vehicle_land_detected, hrt_absolute_time())) {
 			_status_changed = true;
 		}
 
-		// 模式管理更新
-		modeManagementUpdate();
-
 		const hrt_abstime now = hrt_absolute_time();
 
-		// (导航状态 or 故障保护)标志位已更改
+		modeManagementUpdate(now);
+
 		const bool nav_state_or_failsafe_changed = handleModeIntentionAndFailsafe();
 
 		// Run arming checks @ 10Hz
@@ -2671,6 +2684,12 @@ bool Commander::handleModeIntentionAndFailsafe()
 	state.vtol_in_transition_mode = _vehicle_status.in_transition_mode;
 	state.mission_finished = _mission_result_sub.get().finished;
 	state.user_intended_mode = _user_mode_intention.get();
+
+	_position_setpoint_triplet_sub.update();
+	const position_setpoint_s &current_setpoint = _position_setpoint_triplet_sub.get().current;
+	state.fw_mission_takeoff = state.user_intended_mode == vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION
+				   && _vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING
+				   && current_setpoint.valid && current_setpoint.type == position_setpoint_s::SETPOINT_TYPE_TAKEOFF;
 	state.vehicle_type = _vehicle_status.vehicle_type;
 
 	// There might have been a mode change request without changing the user intended mode.
@@ -2763,17 +2782,24 @@ void Commander::checkAndInformReadyForTakeoff()
 #endif // CONFIG_ARCH_BOARD_PX4_SITL
 }
 
-void Commander::modeManagementUpdate()
+void Commander::modeManagementUpdate(hrt_abstime now)
 {
 	ModeManagement::UpdateRequest mode_management_update{};
-	_mode_management.update(_vehicle_status.vehicle_type, _vehicle_status.is_vtol, isArmed(),
-				_vehicle_status.nav_state_user_intention, mode_management_update);
 
-	if (!isArmed() && mode_management_update.change_user_intended_nav_state) {
+	// Without a land detector (UUV, spacecraft) vehicle_land_detected is never published and landed keeps its initial
+	// true. Such vehicles count as not landed, so the setpoint timeout of external modes applies while armed.
+	const bool landed = (_vehicle_land_detected.timestamp != 0) && _vehicle_land_detected.landed;
+
+	_mode_management.update(_vehicle_status.vehicle_type, _vehicle_status.is_vtol, isArmed(), landed,
+				_vehicle_status.nav_state_user_intention, _vehicle_status.nav_state, now, mode_management_update);
+
+	if (mode_management_update.change_user_intended_nav_state
+	    && (!isArmed() || mode_management_update.allow_change_while_armed)) {
 		_user_mode_intention.change(mode_management_update.user_intended_nav_state);
 	}
 
-	if (mode_management_update.control_setpoint_update) {
+	// A setpoint timeout change needs the health checks to update mode_req_other right away
+	if (mode_management_update.control_setpoint_update || mode_management_update.setpoint_timeout_changed) {
 		_status_changed = true;
 	}
 }
@@ -2879,6 +2905,11 @@ void Commander::control_status_leds(bool changed, const uint8_t battery_warning)
 	}
 
 	_last_overload = overload;
+
+	// If LED off mode is enabled do not turn on any FMU LED
+	if (_led_off) {
+		return;
+	}
 
 #if !defined(CONFIG_ARCH_LEDS) && defined(BOARD_HAS_CONTROL_STATUS_LEDS)
 
@@ -3298,14 +3329,19 @@ void Commander::manualControlCheck()
 	if (manual_control_updated && manual_control_setpoint.valid) {
 
 		_last_manual_throttle = manual_control_setpoint.throttle;
+		_last_manual_control_setpoint = manual_control_setpoint;
 
 		if (isArmed()) {
 			// Hand control back to the pilot when they override with the sticks (see MAN_OVERRIDE_SPD).
-			// Only applies to multicopters (incl. VTOLs in MC mode) in auto/offboard modes.
-			// 翻译：当飞行员通过摇杆进行干预(覆盖控制)时，将控制权交还给飞行员(参见 MAN_OVERRIDE_SPD)
-			// 	仅适用于自动 (Auto) 或外部控制 (Offboard) 模式下的多旋翼飞行器(包括处于 MC 模式的 VTOL)
+			// Only applies to multicopters (incl. VTOLs in MC mode).
+			// External modes flown with sticks are excluded.
 			const bool rotary_wing = (_vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING);
-			const bool overridable_mode = _vehicle_control_mode.flag_control_auto_enabled || _vehicle_control_mode.flag_control_offboard_enabled;
+			const bool flown_with_sticks = _failsafe_flags.mode_req_manual_control & (1u << _vehicle_status.nav_state);
+			const bool external_mode = _vehicle_status.nav_state >= Modes::FIRST_EXTERNAL_NAV_STATE
+						   && _vehicle_status.nav_state <= Modes::LAST_EXTERNAL_NAV_STATE
+						   && !flown_with_sticks;
+			const bool overridable_mode = _vehicle_control_mode.flag_control_auto_enabled
+						      || _vehicle_control_mode.flag_control_offboard_enabled || external_mode;
 
 			if (manual_control_setpoint.sticks_moving && rotary_wing && overridable_mode) {
 				// If no failsafe is active, directly change the mode, otherwise pass the request to the failsafe state machine

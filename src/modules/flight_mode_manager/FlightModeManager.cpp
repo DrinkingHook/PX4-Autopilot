@@ -162,6 +162,27 @@ void FlightModeManager::start_flight_task()
 	bool matching_task_running = true;
 	bool task_failure = false;
 	const bool nav_state_descend = (_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_DESCEND);
+	const bool nav_state_takeoff = (_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF);
+	bool takeoff_task_running = false;
+
+	// A takeoff setpoint from a previous navigation state is stale, wait for Navigator's next one
+	if (_vehicle_status_sub.get().nav_state != _takeoff_nav_state) {
+		_takeoff_nav_state = _vehicle_status_sub.get().nav_state;
+		_takeoff_setpoint = false;
+	}
+
+	position_setpoint_triplet_s position_setpoint_triplet;
+
+	if (_position_setpoint_triplet_sub.update(&position_setpoint_triplet)) {
+		_takeoff_setpoint = position_setpoint_triplet.current.valid
+				    && (position_setpoint_triplet.current.type == position_setpoint_s::SETPOINT_TYPE_TAKEOFF);
+	}
+
+	// Precision takeoff moves the takeoff setpoint horizontally, which only FlightTaskAuto follows
+	bool precision_takeoff = false;
+#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+	precision_takeoff = _param_mis_tko_prec.get();
+#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 
 	// Follow me
 	if (_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_FOLLOW_TARGET) {
@@ -194,10 +215,18 @@ void FlightModeManager::start_flight_task()
 		}
 	}
 
+	// Takeoff of any autonomous mode e.g. Takeoff, Mission, VTOL Takeoff
+	// Checking the mode as well avoids running FlightTaskAuto until Navigator's first Takeoff mode setpoint
+	if ((nav_state_takeoff || (_vehicle_control_mode_sub.get().flag_control_auto_enabled && _takeoff_setpoint))
+	    && !nav_state_descend && !precision_takeoff) {
+		found_some_task = true;
+		takeoff_task_running = (switchTask(FlightTaskIndex::Takeoff) == FlightTaskError::NoError);
+	}
+
 	// Navigator interface for autonomous modes
 	// 翻译：只有在启用自动控制（例如在自主模式）时才运行导航任务
 	if (_vehicle_control_mode_sub.get().flag_control_auto_enabled
-	    && !nav_state_descend) {
+	    && !nav_state_descend && !takeoff_task_running) {
 		found_some_task = true;
 
 		if (switchTask(FlightTaskIndex::Auto) != FlightTaskError::NoError) {
@@ -449,19 +478,6 @@ FlightTaskError FlightModeManager::switchTask(int new_task_index)
 
 	switchTask(FlightTaskIndex::None);
 	return FlightTaskError::InvalidTask;
-}
-
-const char *FlightModeManager::errorToString(const FlightTaskError error)
-{
-	switch (error) {
-	case FlightTaskError::NoError: return "No Error";
-
-	case FlightTaskError::InvalidTask: return "Invalid Task";
-
-	case FlightTaskError::ActivationFailed: return "Activation Failed";
-	}
-
-	return "This error is not mapped to a string or is unknown.";
 }
 
 int FlightModeManager::task_spawn(int argc, char *argv[])

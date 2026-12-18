@@ -210,6 +210,7 @@ void Report::reset()
 
 void Report::prepare(uint8_t vehicle_type)
 {
+	_replaced_nav_states = 0;
 	// Get mode requirements before running any checks (in particular the mode checks require them)
 	// 翻译：在运行任何检查之前获取模式要求（特别是模式检查需要这些要求）。
 	mode_util::getModeRequirements(vehicle_type, _failsafe_flags);

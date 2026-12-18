@@ -67,6 +67,31 @@ namespace navigator
 Navigator *g_navigator;
 }
 
+namespace
+{
+constexpr uint8_t COMPONENT_ID_ALL = 0; // MAV_COMP_ID_ALL
+constexpr uint8_t COMPONENT_ID_CAMERA = 100; // MAV_COMP_ID_CAMERA
+
+/**
+ * Target component for a camera command from the camera id param of a mission item.
+ *
+ * @param camera_id Camera id param (1 to 255)
+ * @param fallback Component id used if the camera id is not set
+ */
+uint8_t camera_target_component(float camera_id, uint8_t fallback)
+{
+	if (PX4_ISFINITE(camera_id)) {
+		const long id = lroundf(camera_id);
+
+		if (id > 0 && id <= UINT8_MAX) {
+			return static_cast<uint8_t>(id);
+		}
+	}
+
+	return fallback;
+}
+} // namespace
+
 #if CONFIG_NAVIGATOR_ADSB_FAKE_TRAFFIC
 namespace
 {
@@ -365,8 +390,14 @@ void Navigator::run()
 		_land_detected_sub.update(&_land_detected);
 		_position_controller_status_sub.update();
 		_fw_lateral_guidance_status_sub.update();
-		_takeoff_status_sub.update();
+		_takeoff_status_sub.update(&_takeoff_status);
 		_home_pos_sub.update(&_home_pos);
+
+		vtol_vehicle_status_s vtol_vehicle_status{};
+
+		if (_vtol_vehicle_status_sub.update(&vtol_vehicle_status)) {
+			_front_transition_inhibited = vtol_vehicle_status.fixed_wing_system_failure;
+		}
 
 		// Handle Vehicle commands
 		// 翻译：处理车辆命令
@@ -434,11 +465,9 @@ void Navigator::run()
 
 				position_setpoint.alt = PX4_ISFINITE(cmd.param7) ? cmd.param7 : get_global_position()->alt;
 
-				// 地理围栏允许位置判断
-				if (geofence_allows_position(position_setpoint)) {
-					
-					// triplet 名为三元组 表示为纬度 Lat, 经度 Lon, 高度 Alt
+				const bool emergency_allows_position = geofence_emer_allows_position(position_setpoint);
 
+				if (emergency_allows_position && geofence_cont_allows_position(position_setpoint)) {
 					position_setpoint_triplet_s *rep = get_reposition_triplet();
 					position_setpoint_triplet_s *curr = get_position_setpoint_triplet();
 
@@ -447,7 +476,7 @@ void Navigator::run()
 					rep->previous.yaw = get_local_position()->heading;
 					rep->previous.lat = get_global_position()->lat;
 					rep->previous.lon = get_global_position()->lon;
-					rep->previous.alt = get_global_position()->alt;
+					set_setpoint_altitude_amsl(rep->previous, get_global_position()->alt);
 
 
 					rep->current.type = position_setpoint_s::SETPOINT_TYPE_LOITER;
@@ -490,10 +519,10 @@ void Navigator::run()
 						rep->current.lon = cmd.param6;
 
 						if (PX4_ISFINITE(cmd.param7)) {
-							rep->current.alt = cmd.param7;
+							set_setpoint_altitude_amsl(rep->current, cmd.param7);
 
 						} else {
-							rep->current.alt = get_global_position()->alt;
+							set_setpoint_altitude_amsl(rep->current, get_global_position()->alt);
 						}
 
 					} else if (PX4_ISFINITE(cmd.param7) || PX4_ISFINITE(cmd.param4)) {
@@ -503,18 +532,16 @@ void Navigator::run()
 						rep->current.lon = PX4_ISFINITE(curr->current.lon) ? curr->current.lon : get_global_position()->lon;
 
 						if (PX4_ISFINITE(cmd.param7)) {
-							rep->current.alt = cmd.param7;
+							set_setpoint_altitude_amsl(rep->current, cmd.param7);
 							only_alt_change_requested = true;
 
 						} else {
-							rep->current.alt = get_global_position()->alt;
+							set_setpoint_altitude_amsl(rep->current, get_global_position()->alt);
 						}
 
 					} else {
 						// All three set to NaN - pause vehicle
-						// 翻译：三项都设置为 NaN - 暂停车辆
-						// 如果经纬度,高度或偏航值都无效则锁定当前高度.
-						rep->current.alt = get_global_position()->alt;
+						set_setpoint_altitude_amsl(rep->current, get_global_position()->alt);
 
 						// If the vehicle is already established on a circular loiter (orbit), keep that
 						// loiter's center and shape instead of re-centering the circle on the current
@@ -587,10 +614,15 @@ void Navigator::run()
 
 					_time_loitering_after_gf_breach = 0; // a manual reposition unlatches the post-breach loiter state
 
-				} else {
-					mavlink_log_critical(&_mavlink_log_pub, "Reposition is outside geofence\t");
+				} else if (!emergency_allows_position) {
+					mavlink_log_critical(&_mavlink_log_pub, "Reposition is outside the emergency geofence\t");
 					events::send(events::ID("navigator_reposition_outside_geofence"), {events::Log::Error, events::LogInternal::Info},
-						     "Reposition is outside geofence");
+						     "Reposition is outside the emergency geofence");
+
+				} else {
+					mavlink_log_critical(&_mavlink_log_pub, "Reposition is outside the contingency geofence\t");
+					events::send(events::ID("navigator_reposition_outside_cont_geofence"), {events::Log::Error, events::LogInternal::Info},
+						     "Reposition is outside the contingency geofence");
 				}
 
 				// CMD_DO_REPOSITION is acknowledged by commander
@@ -611,13 +643,20 @@ void Navigator::run()
 					position_setpoint.lon = get_global_position()->lon;
 					position_setpoint.alt = new_alt;
 
-					if (geofence_allows_position(position_setpoint)) {
+					const bool emergency_allows_position = geofence_emer_allows_position(position_setpoint);
+
+					if (emergency_allows_position && geofence_cont_allows_position(position_setpoint)) {
 						_course.set_altitude(new_alt);
 
-					} else {
-						mavlink_log_critical(&_mavlink_log_pub, "Altitude change is outside geofence\t");
+					} else if (!emergency_allows_position) {
+						mavlink_log_critical(&_mavlink_log_pub, "Altitude change is outside the emergency geofence\t");
 						events::send(events::ID("navigator_course_change_altitude_outside_geofence"), {events::Log::Error, events::LogInternal::Info},
-							     "Altitude change is outside geofence");
+							     "Altitude change is outside the emergency geofence");
+
+					} else {
+						mavlink_log_critical(&_mavlink_log_pub, "Altitude change is outside the contingency geofence\t");
+						events::send(events::ID("navigator_course_change_altitude_outside_cont_geofence"), {events::Log::Error, events::LogInternal::Info},
+							     "Altitude change is outside the contingency geofence");
 					}
 
 					// DO_CHANGE_ALTITUDE is acknowledged by commander
@@ -637,7 +676,9 @@ void Navigator::run()
 					// Wait for vehicle_status before handling the next command, otherwise the setpoint could be overwritten
 					_wait_for_vehicle_status_timestamp = hrt_absolute_time();
 
-					if (geofence_allows_position(position_setpoint)) {
+					const bool emergency_allows_position = geofence_emer_allows_position(position_setpoint);
+
+					if (emergency_allows_position && geofence_cont_allows_position(position_setpoint)) {
 						position_setpoint_triplet_s *rep = get_reposition_triplet();
 						position_setpoint_triplet_s *curr = get_position_setpoint_triplet();
 
@@ -645,7 +686,7 @@ void Navigator::run()
 						rep->previous.yaw = get_local_position()->heading;
 						rep->previous.lat = get_global_position()->lat;
 						rep->previous.lon = get_global_position()->lon;
-						rep->previous.alt = get_global_position()->alt;
+						set_setpoint_altitude_amsl(rep->previous, get_global_position()->alt);
 
 						rep->current.type = position_setpoint_s::SETPOINT_TYPE_LOITER;
 
@@ -666,7 +707,7 @@ void Navigator::run()
 						rep->current.lon = PX4_ISFINITE(curr->current.lon) ? curr->current.lon : get_global_position()->lon;
 
 						// set the altitude corresponding to command
-						rep->current.alt = PX4_ISFINITE(cmd.param1) ? cmd.param1 : get_global_position()->alt;
+						set_setpoint_altitude_amsl(rep->current, PX4_ISFINITE(cmd.param1) ? cmd.param1 : get_global_position()->alt);
 
 						if (PX4_ISFINITE(curr->current.loiter_radius) && curr->current.loiter_radius > FLT_EPSILON) {
 							rep->current.loiter_radius = curr->current.loiter_radius;
@@ -686,10 +727,15 @@ void Navigator::run()
 
 						_time_loitering_after_gf_breach = 0; // a manual reposition unlatches the post-breach loiter state
 
-					} else {
-						mavlink_log_critical(&_mavlink_log_pub, "Altitude change is outside geofence\t");
+					} else if (!emergency_allows_position) {
+						mavlink_log_critical(&_mavlink_log_pub, "Altitude change is outside the emergency geofence\t");
 						events::send(events::ID("navigator_change_altitude_outside_geofence"), {events::Log::Error, events::LogInternal::Info},
-							     "Altitude change is outside geofence");
+							     "Altitude change is outside the emergency geofence");
+
+					} else {
+						mavlink_log_critical(&_mavlink_log_pub, "Altitude change is outside the contingency geofence\t");
+						events::send(events::ID("navigator_change_altitude_outside_cont_geofence"), {events::Log::Error, events::LogInternal::Info},
+							     "Altitude change is outside the contingency geofence");
 					}
 
 					// DO_CHANGE_ALTITUDE is acknowledged by commander
@@ -736,7 +782,9 @@ void Navigator::run()
 				// 翻译：在处理下一个命令之前等待vehicle_status，否则设置点可能会被覆盖
 				_wait_for_vehicle_status_timestamp = hrt_absolute_time();
 
-				if (geofence_allows_position(position_setpoint)) {
+				const bool emergency_allows_position = geofence_emer_allows_position(position_setpoint);
+
+				if (emergency_allows_position && geofence_cont_allows_position(position_setpoint)) {
 					position_setpoint_triplet_s *rep = get_reposition_triplet();
 					rep->current.type = position_setpoint_s::SETPOINT_TYPE_LOITER;
 					rep->current.loiter_radius = get_default_loiter_rad();
@@ -761,15 +809,18 @@ void Navigator::run()
 
 					rep->current.lat = position_setpoint.lat;
 					rep->current.lon = position_setpoint.lon;
-					rep->current.alt = position_setpoint.alt;
+					set_setpoint_altitude_amsl(rep->current, position_setpoint.alt);
 
 					rep->current.valid = true;
 					rep->current.timestamp = hrt_absolute_time();
 
 					_time_loitering_after_gf_breach = 0; // a manual reposition unlatches the post-breach loiter state
 
+				} else if (!emergency_allows_position) {
+					mavlink_log_critical(&_mavlink_log_pub, "Orbit is outside the emergency geofence");
+
 				} else {
-					mavlink_log_critical(&_mavlink_log_pub, "Orbit is outside geofence");
+					mavlink_log_critical(&_mavlink_log_pub, "Orbit is outside the contingency geofence");
 				}
 
 				// 在参数定义的八字形轮廓上开始飞行.
@@ -788,7 +839,9 @@ void Navigator::run()
 				// 翻译：等待车辆状态，否则设置点可能会被覆盖
 				_wait_for_vehicle_status_timestamp = hrt_absolute_time();
 
-				if (geofence_allows_position(position_setpoint)) {
+				const bool emergency_allows_position = geofence_emer_allows_position(position_setpoint);
+
+				if (emergency_allows_position && geofence_cont_allows_position(position_setpoint)) {
 					position_setpoint_triplet_s *rep = get_reposition_triplet();
 					rep->current.type = position_setpoint_s::SETPOINT_TYPE_LOITER;
 					rep->current.loiter_minor_radius = fabsf(get_default_loiter_rad());
@@ -816,15 +869,18 @@ void Navigator::run()
 
 					rep->current.lat = position_setpoint.lat;
 					rep->current.lon = position_setpoint.lon;
-					rep->current.alt = position_setpoint.alt;
+					set_setpoint_altitude_amsl(rep->current, position_setpoint.alt);
 
 					rep->current.valid = true;
 					rep->current.timestamp = hrt_absolute_time();
 
 					_time_loitering_after_gf_breach = 0; // a manual reposition unlatches the post-breach loiter state
 
+				} else if (!emergency_allows_position) {
+					mavlink_log_critical(&_mavlink_log_pub, "Figure 8 is outside the emergency geofence");
+
 				} else {
-					mavlink_log_critical(&_mavlink_log_pub, "Figure 8 is outside geofence");
+					mavlink_log_critical(&_mavlink_log_pub, "Figure 8 is outside the contingency geofence");
 				}
 
 #endif // CONFIG_FIGURE_OF_EIGHT
@@ -839,7 +895,7 @@ void Navigator::run()
 				rep->previous.yaw = get_local_position()->heading;
 				rep->previous.lat = get_global_position()->lat;
 				rep->previous.lon = get_global_position()->lon;
-				rep->previous.alt = get_global_position()->alt;
+				set_setpoint_altitude_amsl(rep->previous, get_global_position()->alt);
 
 				rep->current.loiter_radius = get_default_loiter_rad();
 				rep->current.loiter_direction_counter_clockwise = get_default_loiter_CCW();
@@ -880,7 +936,7 @@ void Navigator::run()
 
 				}
 
-				rep->current.alt = cmd.param7;
+				set_setpoint_altitude_amsl(rep->current, cmd.param7);
 
 				rep->current.valid = true;
 				rep->current.timestamp = hrt_absolute_time();
@@ -917,20 +973,20 @@ void Navigator::run()
 
 			} else if (cmd.command == vehicle_command_s::VEHICLE_CMD_DO_LAND_START) {
 
-				// find NAV_CMD_DO_LAND_START in the mission and
-				// use MAV_CMD_MISSION_START to start the mission from the next item containing a position setpoint
-				// 翻译：在任务中找到 NAV_CMD_DO_LAND_START，并使用 MAV_CMD_MISSION_START 从下一个包含位置设定点的项目开始任务。
+				// find NAV_CMD_DO_LAND_START in the mission, set it as the current item
+				// and switch to Mission mode (this does not arm the vehicle)
 				uint8_t result{vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED};
 
-				if (_mission.get_land_start_available()) {
+				if (_mission.get_land_start_available()
+				    && _mission.set_current_mission_index(_mission.get_land_start_index())) {
 					vehicle_command_s vehicle_command{};
-					vehicle_command.command = vehicle_command_s::VEHICLE_CMD_MISSION_START;
-					vehicle_command.param1 = _mission.get_land_start_index();
+					vehicle_command.command = vehicle_command_s::VEHICLE_CMD_SET_NAV_STATE;
+					vehicle_command.param1 = vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION;
 					publish_vehicle_command(vehicle_command);
 
 				} else {
 					PX4_WARN("planned mission landing not available");
-					result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_CANCELLED;
+					result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_FAILED;
 				}
 
 				publish_vehicle_command_ack(cmd, result);
@@ -956,15 +1012,6 @@ void Navigator::run()
 				}
 
 				publish_vehicle_command_ack(cmd, result);
-
-			} else if (cmd.command == vehicle_command_s::VEHICLE_CMD_MISSION_START) {
-				if (_mission_result.valid && PX4_ISFINITE(cmd.param1) && (cmd.param1 >= 0)) {
-					if (!_mission.set_current_mission_index(cmd.param1)) {
-						PX4_WARN("CMD_MISSION_START failed");
-					}
-				}
-
-				// CMD_MISSION_START is acknowledged by commander
 
 			} else if (cmd.command == vehicle_command_s::VEHICLE_CMD_DO_CHANGE_SPEED) {
 				if (cmd.param2 > FLT_EPSILON) {
@@ -1126,7 +1173,6 @@ void Navigator::run()
 		case vehicle_status_s::NAVIGATION_STATE_AUTO_PRECLAND:
 			_pos_sp_triplet_published_invalid_once = false;
 			navigation_mode_new = &_precland;
-			_precland.set_mode(PrecLandMode::Required);
 			break;
 
 		case vehicle_status_s::NAVIGATION_STATE_MANUAL:
@@ -1317,7 +1363,6 @@ void Navigator::geofence_breach_check()
 	}
 
 	if (hrt_elapsed_time(&_last_geofence_check) > GEOFENCE_CHECK_INTERVAL_US) {
-
 		double current_latitude = _global_pos.lat;
 		double current_longitude = _global_pos.lon;
 		float current_altitude = _global_pos.alt;
@@ -1345,20 +1390,26 @@ void Navigator::geofence_breach_check()
 		if (_time_loitering_after_gf_breach > 0) {
 			// while loitering after a breach, only allow new triggers to be set, never cleared.
 			// Prevents the reposition center from walking outward when the vehicle hovers at the fence boundary.
-			// 翻译：在突破后进行悬停时，只允许设置新的触发器，绝不允许清除
-			// 	防止车辆在围栏边界悬停时，重新定位中心向外移动
-			_geofence_result.geofence_max_dist_triggered |= !_geofence.isCloserThanMaxDistToHome(current_latitude,
+			_geofence_result.geofence_emer_max_dist_triggered |= !_geofence.isCloserThanMaxDistToHome(current_latitude,
 					current_longitude, current_altitude);
-			_geofence_result.geofence_max_alt_triggered |= !_geofence.isBelowMaxAltitude(current_altitude);
-			_geofence_result.geofence_custom_fence_triggered |= !_geofence.isInsidePolygonOrCircle(current_latitude,
+			_geofence_result.geofence_emer_max_alt_triggered |= !_geofence.isBelowMaxAltitude(current_altitude);
+			_geofence_result.geofence_emer_custom_fence_triggered |= !_geofence.isInsidePolygonOrCircle(current_latitude,
 					current_longitude, current_altitude);
+			_geofence_result.geofence_cont_max_dist_triggered |= !_geofence.isCloserThanContMaxDistToHome(current_latitude,
+					current_longitude);
+			_geofence_result.geofence_cont_custom_fence_triggered |= !_geofence.isInsideContGeofence(current_latitude,
+					current_longitude);
 
 		} else {
-			_geofence_result.geofence_max_dist_triggered = !_geofence.isCloserThanMaxDistToHome(current_latitude,
+			_geofence_result.geofence_emer_max_dist_triggered = !_geofence.isCloserThanMaxDistToHome(current_latitude,
 					current_longitude, current_altitude);
-			_geofence_result.geofence_max_alt_triggered = !_geofence.isBelowMaxAltitude(current_altitude);
-			_geofence_result.geofence_custom_fence_triggered = !_geofence.isInsidePolygonOrCircle(current_latitude,
+			_geofence_result.geofence_emer_max_alt_triggered = !_geofence.isBelowMaxAltitude(current_altitude);
+			_geofence_result.geofence_emer_custom_fence_triggered = !_geofence.isInsidePolygonOrCircle(current_latitude,
 					current_longitude, current_altitude);
+			_geofence_result.geofence_cont_max_dist_triggered = !_geofence.isCloserThanContMaxDistToHome(current_latitude,
+					current_longitude);
+			_geofence_result.geofence_cont_custom_fence_triggered = !_geofence.isInsideContGeofence(current_latitude,
+					current_longitude);
 		}
 
 		const auto now = hrt_absolute_time();
@@ -1366,15 +1417,49 @@ void Navigator::geofence_breach_check()
 		_last_geofence_check = now;
 
 		_geofence_result.timestamp = now;
-		_geofence_result.geofence_action = _geofence.getGeofenceAction();
+		_geofence_result.geofence_emer_action = _geofence.getGeofenceAction();
+		_geofence_result.geofence_cont_action = _geofence.getContGeofenceAction();
 
-		const bool breach = _geofence_result.geofence_max_dist_triggered
-				    || _geofence_result.geofence_max_alt_triggered
-				    || _geofence_result.geofence_custom_fence_triggered;
+		const bool breach_emergency = _geofence_result.geofence_emer_max_dist_triggered
+					      || _geofence_result.geofence_emer_max_alt_triggered
+					      || _geofence_result.geofence_emer_custom_fence_triggered;
+		const bool breach_contingency = _geofence_result.geofence_cont_max_dist_triggered
+						|| _geofence_result.geofence_cont_custom_fence_triggered;
 
-		if (breach) {
-			if (!_geofence_reposition_sent && global_position_valid && _vstatus.arming_state == vehicle_status_s::ARMING_STATE_ARMED
-			    && _geofence.getGeofenceAction() == geofence_result_s::GF_ACTION_LOITER) {
+		// Tell when a breach that Commander reports (action not None) ends while armed. A breach stays set while
+		// holding after it, so a loiter circle that crosses back inside sends nothing.
+		const bool armed = _vstatus.arming_state == vehicle_status_s::ARMING_STATE_ARMED;
+		const bool report_emergency = armed && _geofence_result.geofence_emer_action != geofence_result_s::GF_ACTION_NONE;
+		const bool report_contingency = armed && _geofence_result.geofence_cont_action != geofence_result_s::GF_ACTION_NONE;
+
+		if (report_emergency && _geofence_emer_breach_reported && !breach_emergency) {
+			mavlink_log_info(&_mavlink_log_pub, "Emergency geofence breach ended\t");
+			events::send(events::ID("navigator_gf_emer_breach_ended"), events::Log::Info, "Emergency geofence breach ended");
+		}
+
+		if (report_contingency && _geofence_cont_breach_reported && !breach_contingency) {
+			mavlink_log_info(&_mavlink_log_pub, "Contingency geofence breach ended\t");
+			events::send(events::ID("navigator_gf_cont_breach_ended"), events::Log::Info, "Contingency geofence breach ended");
+		}
+
+		_geofence_emer_breach_reported = report_emergency && breach_emergency;
+		_geofence_cont_breach_reported = report_contingency && breach_contingency;
+
+		// For the Hold action Navigator sets where to hold, once per breach. The emergency and the contingency
+		// geofence each ask for their own breach: a pilot who takes over after the contingency geofence Hold
+		// and flies on is held again at the emergency geofence.
+		const bool can_hold = global_position_valid && _vstatus.arming_state == vehicle_status_s::ARMING_STATE_ARMED;
+		const bool hold_emergency = breach_emergency && !_geofence_emer_reposition_sent && can_hold
+					    && _geofence_result.geofence_emer_action == geofence_result_s::GF_ACTION_LOITER;
+		const bool hold_contingency = breach_contingency && !_geofence_cont_reposition_sent && can_hold
+					      && _geofence_result.geofence_cont_action == geofence_result_s::GF_ACTION_LOITER;
+
+		if (hold_emergency || hold_contingency) {
+
+			// A vehicle that already holds after the contingency geofence breach keeps that position.
+			// Holding where it then breaches the emergency geofence would move it out, for example when
+			// it overshoots while braking or turning.
+			if (_time_loitering_after_gf_breach == 0) {
 
 				const position_setpoint_s current = get_position_setpoint_triplet()->current;
 				double loiter_center_lat = _global_pos.lat;
@@ -1393,7 +1478,7 @@ void Navigator::geofence_breach_check()
 				rep->current.yaw = NAN;
 				rep->current.lat = loiter_center_lat;
 				rep->current.lon = loiter_center_lon;
-				rep->current.alt = _global_pos.alt;
+				set_setpoint_altitude_amsl(rep->current, _global_pos.alt);
 				rep->current.valid = true;
 				rep->current.loiter_radius = get_default_loiter_rad();
 				rep->current.type = position_setpoint_s::SETPOINT_TYPE_LOITER;
@@ -1401,13 +1486,13 @@ void Navigator::geofence_breach_check()
 				rep->current.acceptance_radius = get_acceptance_radius();
 				rep->current.cruising_speed = get_cruising_speed();
 
-				_geofence_reposition_sent = true;
 				_time_loitering_after_gf_breach = now;
 			}
-
-		} else {
-			_geofence_reposition_sent = false;
 		}
+
+		// Remembered until the breach ends, so that the next breach holds again.
+		_geofence_emer_reposition_sent = breach_emergency && (_geofence_emer_reposition_sent || hold_emergency);
+		_geofence_cont_reposition_sent = breach_contingency && (_geofence_cont_reposition_sent || hold_contingency);
 
 		_geofence_result_pub.publish(_geofence_result);
 	}
@@ -1422,10 +1507,17 @@ int Navigator::run_trampoline(int argc, char *argv[])
 
 int Navigator::task_spawn(int argc, char *argv[])
 {
+#if CONFIG_NAVIGATOR_FULL_MISSION_CACHE_SIZE > 0
+	// Route planning runs on this task.
+	static constexpr int kStackSize = 6000;
+#else
+	static constexpr int kStackSize = 3584;
+#endif // CONFIG_NAVIGATOR_FULL_MISSION_CACHE_SIZE
+
 	desc.task_id = px4_task_spawn_cmd("navigator",
 					  SCHED_DEFAULT,
 					  SCHED_PRIORITY_NAVIGATION,
-					  PX4_STACK_ADJUSTED(3584),
+					  PX4_STACK_ADJUSTED(kStackSize),
 					  (px4_main_t)&run_trampoline,
 					  (char *const *)argv);
 
@@ -1622,6 +1714,13 @@ void Navigator::check_traffic()
 }
 #endif // CONFIG_NAVIGATOR_ADSB
 
+bool Navigator::mc_takeoff_completed() const
+{
+	// The takeoff state machine only exists on multicopters
+	return (_vstatus.vehicle_type != vehicle_status_s::VEHICLE_TYPE_ROTARY_WING)
+	       || (_takeoff_status.takeoff_state == takeoff_status_s::TAKEOFF_STATE_FLIGHT);
+}
+
 bool Navigator::fw_climbout_completed(float fallback_altitude_amsl)
 {
 	if (_pos_sp_triplet.current.type != position_setpoint_s::SETPOINT_TYPE_TAKEOFF) {
@@ -1798,13 +1897,13 @@ void Navigator::publish_vehicle_command(vehicle_command_s &vehicle_command)
 	vehicle_command.confirmation = false;
 	vehicle_command.from_external = false;
 
-	int target_camera_component_id;
-
 	// The camera commands are not processed on the autopilot but will be
 	// sent to the mavlink links to other components.
-	// 翻译：相机命令不会在自动驾驶仪上处理，而是将它们发送到其他组件的MAVLink链接
+	// The target component is the camera id set in the mission item, if any.
 	switch (vehicle_command.command) {
 	case NAV_CMD_IMAGE_START_CAPTURE:
+		// Target id from param 1 (read before the params are overwritten below)
+		vehicle_command.target_component = camera_target_component(vehicle_command.param1, COMPONENT_ID_CAMERA);
 
 		if (static_cast<int>(vehicle_command.param3) == 1) {
 			// When sending a single capture we need to include the sequence number, thus camera_trigger needs to handle this command
@@ -1824,63 +1923,49 @@ void Navigator::publish_vehicle_command(vehicle_command_s &vehicle_command)
 			// For multiple pictures the sequence number does not need to be included, thus there is no need to go through camera_trigger
 			// 翻译：对于多张照片，无需包含序列号，因此无需调用 camera_trigger
 			_is_capturing_images = true;
-		}
-
-		target_camera_component_id = static_cast<int>(vehicle_command.param1); // Target id from param 1
-
-		if (target_camera_component_id > 0 && target_camera_component_id < 256) {
-			vehicle_command.target_component = target_camera_component_id;
-
-		} else {
-			vehicle_command.target_component = 100; // MAV_COMP_ID_CAMERA
+			_capturing_camera_component_id = vehicle_command.target_component;
 		}
 
 		break;
 
 	case NAV_CMD_IMAGE_STOP_CAPTURE:
 		_is_capturing_images = false;
-		target_camera_component_id = static_cast<int>(vehicle_command.param1); // Target id from param 1
-
-		if (target_camera_component_id > 0 && target_camera_component_id < 256) {
-			vehicle_command.target_component = target_camera_component_id;
-
-		} else {
-			vehicle_command.target_component = 100; // MAV_COMP_ID_CAMERA
-		}
-
+		vehicle_command.target_component = camera_target_component(vehicle_command.param1, COMPONENT_ID_CAMERA);
 		break;
 
 	case NAV_CMD_SET_CAMERA_MODE:
-		target_camera_component_id = static_cast<int>(vehicle_command.param1); // Target id from param 1
-
-		if (target_camera_component_id > 0 && target_camera_component_id < 256) {
-			vehicle_command.target_component = target_camera_component_id;
-
-		} else {
-			vehicle_command.target_component = 100; // MAV_COMP_ID_CAMERA
-		}
-
+	case NAV_CMD_SET_CAMERA_SOURCE:
+		// Target id from param 1
+		vehicle_command.target_component = camera_target_component(vehicle_command.param1, COMPONENT_ID_CAMERA);
 		break;
 
-	case NAV_CMD_SET_CAMERA_SOURCE:
-		target_camera_component_id = static_cast<int>(vehicle_command.param1); // Target id from param 1
-
-		if (target_camera_component_id > 0 && target_camera_component_id < 256) {
-			vehicle_command.target_component = target_camera_component_id;
-
-		} else {
-			vehicle_command.target_component = 100; // MAV_COMP_ID_CAMERA
-		}
-
+	case NAV_CMD_VIDEO_STOP_CAPTURE:
+		// Target id from param 2
+		vehicle_command.target_component = camera_target_component(vehicle_command.param2, COMPONENT_ID_CAMERA);
 		break;
 
 	case NAV_CMD_VIDEO_START_CAPTURE:
-	case NAV_CMD_VIDEO_STOP_CAPTURE:
-		vehicle_command.target_component = 100; // MAV_COMP_ID_CAMERA
+	case NAV_CMD_SET_CAMERA_ZOOM:
+	case NAV_CMD_SET_CAMERA_FOCUS:
+		// Target id from param 3
+		vehicle_command.target_component = camera_target_component(vehicle_command.param3, COMPONENT_ID_CAMERA);
+		break;
+
+	// The trigger commands are also handled by camera_trigger on the autopilot,
+	// so they are broadcast unless a camera id is set.
+	case NAV_CMD_DO_SET_CAM_TRIGG_INTERVAL:
+		// Target id from param 3
+		vehicle_command.target_component = camera_target_component(vehicle_command.param3, COMPONENT_ID_ALL);
+		break;
+
+	case NAV_CMD_DO_SET_CAM_TRIGG_DIST:
+	case NAV_CMD_DO_TRIGGER_CONTROL:
+		// Target id from param 4
+		vehicle_command.target_component = camera_target_component(vehicle_command.param4, COMPONENT_ID_ALL);
 		break;
 
 	default:
-		vehicle_command.target_component = 0;
+		vehicle_command.target_component = COMPONENT_ID_ALL;
 		break;
 	}
 
@@ -1957,24 +2042,34 @@ Navigator::stop_capturing_images()
 	if (_is_capturing_images) {
 		vehicle_command_s vehicle_command{};
 		vehicle_command.command = NAV_CMD_IMAGE_STOP_CAPTURE;
-		vehicle_command.param1 = 0.f;
+		vehicle_command.param1 = _capturing_camera_component_id; // Camera that was started
 		publish_vehicle_command(vehicle_command);
 
 		// _is_capturing_images is reset inside publish_vehicle_command.
 	}
 }
 
-/**
- * @brief 检查当前位置是否在地理围栏内
- * @param pos 当前位置
- */
-bool Navigator::geofence_allows_position(const vehicle_global_position_s &pos)
+bool Navigator::geofence_emer_allows_position(const vehicle_global_position_s &pos)
 {
 	if ((_geofence.getGeofenceAction() != geofence_result_s::GF_ACTION_NONE) &&
 	    (_geofence.getGeofenceAction() != geofence_result_s::GF_ACTION_WARN)) {
 
 		if (PX4_ISFINITE(pos.lat) && PX4_ISFINITE(pos.lon) && PX4_ISFINITE(pos.alt)) {
 			return _geofence.checkPointAgainstAllGeofences(pos.lat, pos.lon, pos.alt);
+		}
+	}
+
+	return true;
+}
+
+bool Navigator::geofence_cont_allows_position(const vehicle_global_position_s &pos)
+{
+	if ((_geofence.getContGeofenceAction() != geofence_result_s::GF_ACTION_NONE) &&
+	    (_geofence.getContGeofenceAction() != geofence_result_s::GF_ACTION_WARN)) {
+
+		if (PX4_ISFINITE(pos.lat) && PX4_ISFINITE(pos.lon)) {
+			return _geofence.isCloserThanContMaxDistToHome(pos.lat, pos.lon)
+			       && _geofence.isInsideContGeofence(pos.lat, pos.lon);
 		}
 	}
 
@@ -1989,17 +2084,19 @@ float Navigator::geofence_avoidance_margin() const
 	// that the margin is large enough to turn around / stop / carry out the desired failsafe action in time.
 	// 翻译：这些间距应高于每种车辆类型可能产生的水平跟踪误差。如果将放大后的多边形用于预测地理围栏的保险功能，还要确保空间足够大，能够及时转身/停止/执行所需的安全措施
 
+	// Return also keeps the contingency geofence margin, so its route does not trigger GF_CONT_ACTION.
+	const float contingency_margin = _geofence.getContGeofencePlanMargin();
+
 	if (_vstatus.is_vtol || _vstatus.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING) {
 
 		// Use FW loiter radius even for VTOL in MC -- changing the
 		// margin on transition is confusing and RTLing in MC as a VTOL
 		// is a very rare edge case
-		// 翻译：即使在MC中VTOL也使用FW滞空半径——改变过渡时的余距令人困惑，而在MC中作为VTOL进行RTL是非常罕见的边缘情况
-		return get_default_loiter_rad();
+		return contingency_margin + get_default_loiter_rad();
 	}
 
 	// MC, rover, unspecified
-	return 2.0f * get_default_acceptance_radius();
+	return contingency_margin + 2.0f * get_default_acceptance_radius();
 }
 #endif // CONFIG_NAVIGATOR_GEOFENCE_AVOIDANCE
 

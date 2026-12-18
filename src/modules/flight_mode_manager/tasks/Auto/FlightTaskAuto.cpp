@@ -36,6 +36,7 @@
 
 #include "FlightTaskAuto.hpp"
 #include <mathlib/mathlib.h>
+#include <lib/altitude_reference/AltitudeReference.hpp>
 #include <float.h>
 
 using namespace matrix;
@@ -59,20 +60,7 @@ bool FlightTaskAuto::activate(const trajectory_setpoint_s &last_setpoint)
 	Vector3f pos_prev{last_setpoint.position};
 	Vector3f accel_prev{last_setpoint.acceleration};
 
-	for (int i = 0; i < 3; i++) {
-		// If the position setpoint is unknown, set to the current position
-		// 翻译：如果设定点的位置是未知的，则设置为当前的位置
-		if (!PX4_ISFINITE(pos_prev(i))) { pos_prev(i) = _position(i); }
-
-		// If the velocity setpoint is unknown, set to the current velocity
-		// 翻译：如果设定点的速度是位置的，则设置为当前的速度
-		if (!PX4_ISFINITE(vel_prev(i))) { vel_prev(i) = _velocity(i); }
-
-		// If accel setpoint unknown, set to the current accel
-		if (!PX4_ISFINITE(accel_prev(i))) { accel_prev(i) = _acceleration(i); }
-	}
-
-	// 位置平滑器状态重置(使用现传入的参数)
+	_fillUnknownSetpoints(accel_prev, vel_prev, pos_prev);
 	_position_smoothing.reset(accel_prev, vel_prev, pos_prev);
 
 	// 上一次的yaw设定点
@@ -97,9 +85,10 @@ void FlightTaskAuto::reActivate()
 {
 	FlightTask::reActivate();
 
-	// On ground, reset acceleration and velocity to zero
-	// 在地面上，重置加速度,速度为0
-	_position_smoothing.reset({0.f, 0.f, 0.f}, {0.f, 0.f, 0.7f}, _position);
+	// On ground, start from zero acceleration and a small downward velocity for a smooth takeoff.
+	// Keep the velocity within the descent limit or it triggers emergency braking, which blocks the takeoff.
+	const float initial_velocity_down = math::min(0.7f, _param_mpc_z_vel_max_dn.get());
+	_position_smoothing.reset({0.f, 0.f, 0.f}, {0.f, 0.f, initial_velocity_down}, _position);
 }
 
 // 更新初始化
@@ -114,9 +103,9 @@ bool FlightTaskAuto::updateInitialize()
 #if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 	// Read status first so setpoint_adjusted cannot be paired with an older triplet.
 	_prec_takeoff_status_sub.update();
+	_takeoff_status_sub.update();
 #endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 	_position_setpoint_triplet_sub.update();
-	_takeoff_status_sub.update();
 
 	// require valid reference and valid target
 	ret = ret && _evaluateGlobalReference() && _evaluatePositionSetpointTriplet();
@@ -186,42 +175,13 @@ bool FlightTaskAuto::update()
 		_velocity_setpoint(2) = NAN;
 		break;
 
-	case WaypointType::takeoff: {
-			_position_setpoint = _triplet_current;
-			_velocity_setpoint.setNaN();
-
-			if (_type_previous != WaypointType::takeoff) {
-				_takeoff_liftoff_position.setNaN();
-				_time_stamp_airborne = 0;
-			}
-
-			// 处于空中状态
-			const bool airborne = _takeoff_status_sub.get().takeoff_state >= takeoff_status_s::TAKEOFF_STATE_FLIGHT;
-
-			if (!airborne) {
-				// 记录起飞位置
-				_takeoff_liftoff_position = _position;
-				// 强制平滑器保持当前 XY 位置
-				_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
-				_time_stamp_airborne = 0;
-
-			} else if (_time_stamp_airborne == 0) {
-				// 记录起飞时间
-				_time_stamp_airborne = _time_stamp_current;
-			}
-
-			// Hold the liftoff position until airborne for MIS_TKO_PREC_DLY and Navigator has moved the setpoint onto the target.
-			// 翻译：保持起飞位置不变，直到满足以下条件：持续时间达到 MIS_TKO_PREC_DLY 且导航器已将设定点移动至目标位置
-			if (Vector2f(_takeoff_liftoff_position).isAllFinite() && !_followPrecisionTakeoffTarget()) {
-				_position_setpoint.xy() = _takeoff_liftoff_position.xy();
-			}
-
-			if (PX4_ISFINITE(_takeoff_liftoff_position(2)) && (_takeoff_liftoff_position(2) - _position(2)) < 1.f) {
-				_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
-			}
-
-			break;
-		}
+	case WaypointType::takeoff:
+		_position_setpoint = _triplet_current;
+		_velocity_setpoint.setNaN();
+#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+		_preparePrecisionTakeoffSetpoints();
+#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+		break;
 
 	case WaypointType::loiter:
 	case WaypointType::position:
@@ -480,9 +440,8 @@ bool FlightTaskAuto::_evaluatePositionSetpointTriplet()
 {
 	const position_setpoint_triplet_s &position_setpoint_triplet = _position_setpoint_triplet_sub.get();
 
-	// Check if triplet is valid. There must be at least a valid altitude.
-	// 翻译：检查三元组是否有效。必须至少有一个有效的高度值。
-	if (!position_setpoint_triplet.current.valid || !PX4_ISFINITE(position_setpoint_triplet.current.alt)) {
+	// Check if triplet is valid. There must be at least a valid AMSL altitude.
+	if (!position_setpoint_triplet.current.valid || !setpoint_altitude_is_amsl(position_setpoint_triplet.current)) {
 		// Best we can do is to just set all waypoints to current state
 		_triplet_previous = _triplet_current = _triplet_next = _position;
 		_type = WaypointType::loiter;
@@ -568,7 +527,8 @@ bool FlightTaskAuto::_evaluatePositionSetpointTriplet()
 			_triplet_current(2) = _position(2);
 		}
 
-		if (_isFinite(position_setpoint_triplet.previous) && position_setpoint_triplet.previous.valid) {
+		if (position_setpoint_triplet.previous.valid && setpoint_position_is_finite(position_setpoint_triplet.previous)
+		    && setpoint_altitude_is_amsl(position_setpoint_triplet.previous)) {
 			_reference_position.project(position_setpoint_triplet.previous.lat,
 						    position_setpoint_triplet.previous.lon, _triplet_previous(0), _triplet_previous(1));
 			_triplet_previous(2) = -(position_setpoint_triplet.previous.alt - _reference_altitude);
@@ -582,7 +542,8 @@ bool FlightTaskAuto::_evaluatePositionSetpointTriplet()
 		if (_type == WaypointType::loiter) {
 			_triplet_next = _triplet_current;
 
-		} else if (_isFinite(position_setpoint_triplet.next) && position_setpoint_triplet.next.valid) {
+		} else if (position_setpoint_triplet.next.valid && setpoint_position_is_finite(position_setpoint_triplet.next)
+			   && setpoint_altitude_is_amsl(position_setpoint_triplet.next)) {
 			_reference_position.project(position_setpoint_triplet.next.lat,
 						    position_setpoint_triplet.next.lon, _triplet_next(0), _triplet_next(1));
 			_triplet_next(2) = -(position_setpoint_triplet.next.alt - _reference_altitude);
@@ -710,14 +671,6 @@ void FlightTaskAuto::_set_heading_from_mode()
 	_yawspeed_setpoint = NAN;
 }
 
-bool FlightTaskAuto::_isFinite(const position_setpoint_s &sp)
-{
-	return (PX4_ISFINITE(sp.lat) && PX4_ISFINITE(sp.lon) && PX4_ISFINITE(sp.alt));
-}
-
-/**
- * @brief 评估全局参考
- */
 bool FlightTaskAuto::_evaluateGlobalReference()
 {
 	// Without a global origin the reference is the local origin, which doesn't move. With one, refresh on
@@ -783,9 +736,13 @@ void FlightTaskAuto::_ekfResetHandlerPositionXY(const matrix::Vector2f &delta_xy
 {
 	_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
 
+#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+
 	if (Vector2f(_takeoff_liftoff_position).isAllFinite()) {
 		_takeoff_liftoff_position.xy() += delta_xy;
 	}
+
+#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 }
 
 void FlightTaskAuto::_ekfResetHandlerVelocityXY(const matrix::Vector2f &delta_vxy)
@@ -797,9 +754,13 @@ void FlightTaskAuto::_ekfResetHandlerPositionZ(const float delta_z)
 {
 	_position_smoothing.forceSetPosition({NAN, NAN, _position(2)});
 
+#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+
 	if (PX4_ISFINITE(_takeoff_liftoff_position(2))) {
 		_takeoff_liftoff_position(2) += delta_z;
 	}
+
+#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 }
 
 void FlightTaskAuto::_ekfResetHandlerVelocityZ(const float delta_vz)
@@ -989,12 +950,6 @@ void FlightTaskAuto::_updateTrajConstraints()
 	_constraints.speed_up = math::max(_constraints.speed_up, 1.2f * _param_mpc_z_v_auto_up.get());;
 }
 
-bool FlightTaskAuto::_highEnoughForLandingGear()
-{
-	// return true if altitude is above two meters
-	return _dist_to_ground > 2.0f;
-}
-
 void FlightTaskAuto::updateParams()
 {
 	FlightTask::updateParams();
@@ -1003,13 +958,39 @@ void FlightTaskAuto::updateParams()
 	_param_mpc_land_alt1.set(math::max(_param_mpc_land_alt1.get(), _param_mpc_land_alt2.get()));
 }
 
+#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
+void FlightTaskAuto::_preparePrecisionTakeoffSetpoints()
+{
+	if (_type_previous != WaypointType::takeoff) {
+		_takeoff_liftoff_position.setNaN();
+		_time_stamp_airborne = 0;
+	}
+
+	const bool airborne = _takeoff_status_sub.get().takeoff_state >= takeoff_status_s::TAKEOFF_STATE_FLIGHT;
+
+	if (!airborne) {
+		_takeoff_liftoff_position = _position;
+		_position_smoothing.forceSetPosition({_position(0), _position(1), NAN});
+		_time_stamp_airborne = 0;
+
+	} else if (_time_stamp_airborne == 0) {
+		_time_stamp_airborne = _time_stamp_current;
+	}
+
+	// Hold the liftoff position until airborne for MIS_TKO_PREC_DLY and Navigator has moved the setpoint onto the target.
+	if (Vector2f(_takeoff_liftoff_position).isAllFinite() && !_followPrecisionTakeoffTarget()) {
+		_position_setpoint.xy() = _takeoff_liftoff_position.xy();
+	}
+
+	if (PX4_ISFINITE(_takeoff_liftoff_position(2)) && (_takeoff_liftoff_position(2) - _position(2)) < 1.f) {
+		_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
+	}
+}
+
 bool FlightTaskAuto::_followPrecisionTakeoffTarget() const
 {
-#if defined(CONFIG_MODULES_VISION_TARGET_ESTIMATOR) && CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 	const float airborne_time_s = (_time_stamp_current - _time_stamp_airborne) * 1e-6f;
 	const bool airborne_long_enough = (_time_stamp_airborne != 0) && (airborne_time_s >= _param_mis_tko_prec_dly.get());
 	return airborne_long_enough && _prec_takeoff_status_sub.get().setpoint_adjusted;
-#else
-	return false;
-#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR
 }
+#endif // CONFIG_MODULES_VISION_TARGET_ESTIMATOR

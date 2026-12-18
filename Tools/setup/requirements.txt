@@ -1,4 +1,5 @@
 argcomplete
+astyle-py==1.1.0
 cerberus
 coverage
 empy>=3.3,<4
@@ -15,6 +16,7 @@ nunavut>=1.1.0
 packaging
 pandas>=0.21
 pkgconfig
+prek
 psutil
 pycryptodome
 pygments

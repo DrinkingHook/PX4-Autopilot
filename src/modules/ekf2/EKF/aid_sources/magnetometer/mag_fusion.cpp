@@ -50,17 +50,7 @@
 
 #include <mathlib/mathlib.h>
 
-/**
- * @brief 磁力计融合
- * @param mag 磁力计测量值
- * @param R_MAG 磁力计测量噪声协方差矩阵
- * @param H 状态向量的观测雅可比矩阵
- * @param aid_src 磁力计辅助源结构体
- * @param update_all_states 是否更新所有状态
- * @param update_tilt 是否更新倾斜状态
- * @return 是否成功融合磁力计数据
- */
-bool Ekf::fuseMag(const Vector3f &mag, const float R_MAG, VectorState &H, estimator_aid_source3d_s &aid_src,
+bool Ekf::fuseMag(const float R_MAG, VectorState &H, estimator_aid_source3d_s &aid_src,
 		  bool update_all_states, bool update_tilt)
 {
 	// if any axis failed, abort the mag fusion
@@ -75,6 +65,8 @@ bool Ekf::fuseMag(const Vector3f &mag, const float R_MAG, VectorState &H, estima
 				 : 0.f;
 	float delta_heading_max = math::radians(1.f) * dt_heading;
 
+	VectorState state_correction;
+
 	// update the states and covariance using sequential fusion of the magnetometer components
 	for (uint8_t index = 0; index <= 2; index++) {
 		// Calculate Kalman gains and observation jacobians
@@ -85,10 +77,6 @@ bool Ekf::fuseMag(const Vector3f &mag, const float R_MAG, VectorState &H, estima
 			// recalculate innovation variance because state covariances have changed due to previous fusion (linearise using the same initial state for all axes)
 			sym::ComputeMagYInnovVarAndH(state_vector, P, R_MAG, FLT_EPSILON, &aid_src.innovation_variance[index], &H);
 
-			// recalculate innovation using the updated state
-			aid_src.innovation[index] = _state.quat_nominal.rotateVectorInverse(_state.mag_I)(index) + _state.mag_B(index) - mag(
-							    index);
-
 		} else if (index == 2) {
 			// we do not fuse synthesized magnetomter measurements when doing 3D fusion
 			if (_control_status.flags.synthetic_mag_z) {
@@ -97,14 +85,13 @@ bool Ekf::fuseMag(const Vector3f &mag, const float R_MAG, VectorState &H, estima
 
 			// recalculate innovation variance because state covariances have changed due to previous fusion (linearise using the same initial state for all axes)
 			sym::ComputeMagZInnovVarAndH(state_vector, P, R_MAG, FLT_EPSILON, &aid_src.innovation_variance[index], &H);
-
-			// recalculate innovation using the updated state
-			aid_src.innovation[index] = _state.quat_nominal.rotateVectorInverse(_state.mag_I)(index) + _state.mag_B(index) - mag(
-							    index);
 		}
 
 		if (aid_src.innovation_variance[index] < R_MAG) {
 			ECL_ERR("mag numerical error covariance reset");
+
+			// keep the covariance and state consistent by applying the correction accumulated so far
+			applyStateCorrection(state_correction);
 
 			// we need to re-initialise covariances and abort this fusion step
 			if (update_all_states) {
@@ -143,7 +130,8 @@ bool Ekf::fuseMag(const Vector3f &mag, const float R_MAG, VectorState &H, estima
 		}
 
 		// limit total heading change rate to prevent rapid wrong convergence when heading variance is high
-		const float delta_heading = Kfusion(State::quat_nominal.idx + 2) * aid_src.innovation[index];
+		const float innov_corrected = aid_src.innovation[index] + H.dot(state_correction);
+		const float delta_heading = Kfusion(State::quat_nominal.idx + 2) * innov_corrected;
 		const float delta_heading_abs = fabsf(delta_heading);
 
 		if (delta_heading_abs > delta_heading_max) {
@@ -154,8 +142,10 @@ bool Ekf::fuseMag(const Vector3f &mag, const float R_MAG, VectorState &H, estima
 			delta_heading_max -= delta_heading_abs;
 		}
 
-		measurementUpdate(Kfusion, H, aid_src.observation_variance[index], aid_src.innovation[index]);
+		accumulateMeasurementUpdate(Kfusion, H, aid_src.observation_variance[index], aid_src.innovation[index], state_correction);
 	}
+
+	applyStateCorrection(state_correction);
 
 	_fault_status.flags.bad_mag_x = false;
 	_fault_status.flags.bad_mag_y = false;
